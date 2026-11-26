@@ -122,27 +122,18 @@ export default function App() {
       publicUrl = publicURLData.publicUrl;
     }
 
-    const newUtility = Number(paymentToUpdate.utility_amount) + share;
-    const newTotal = Number(paymentToUpdate.rent_amount) + newUtility;
-
-    const { error } = await supabase
-      .from('payments')
-      .update({
-        utility_amount: newUtility,
-        total: newTotal,
-      })
-      .eq('id', monthId);
+    // Utenze e totale del mese vengono ricalcolati dal database (trigger su 'bills')
+    const { error } = await supabase.from('bills').insert([
+      {
+        payment_id: monthId,
+        utility_type: billForm.type,
+        total_bill_amount: parseFloat(billForm.billAmount) || share,
+        tenant_share: share,
+        file_url: publicUrl,
+      },
+    ]);
 
     if (!error) {
-      await supabase.from('bills').insert([
-        {
-          payment_id: monthId,
-          utility_type: billForm.type,
-          total_bill_amount: parseFloat(billForm.billAmount) || share,
-          tenant_share: share,
-          file_url: publicUrl,
-        },
-      ]);
 
       alert('Documento caricato e collegato con successo in automatico!');
       fetchData();
@@ -160,6 +151,16 @@ export default function App() {
     } else {
       alert('Errore nel salvataggio su database: ' + error.message);
     }
+  };
+
+  const handleDeleteBill = async (billId: number, label: string) => {
+    if (!window.confirm(`Eliminare la bolletta "${label}"? Utenze e totale verranno ricalcolati.`)) return;
+    const { error } = await supabase.from('bills').delete().eq('id', billId);
+    if (error) {
+      alert('Errore durante l\'eliminazione: ' + error.message);
+      return;
+    }
+    fetchData();
   };
 
   const togglePaymentStatus = async (id: number, currentStatus: string) => {
@@ -793,8 +794,8 @@ export default function App() {
                         {monthBills.length > 0 ? (
                           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
                             {monthBills.map((b) => (
+                              <span key={b.id} style={{ display: 'inline-flex', alignItems: 'center', gap: '2px' }}>
                               <a
-                                key={b.id}
                                 href={b.file_url}
                                 target="_blank"
                                 rel="noopener noreferrer"
@@ -813,6 +814,14 @@ export default function App() {
                               >
                                 <Paperclip size={10} /> {b.utility_type} (€ {b.tenant_share})
                               </a>
+                              <button
+                                onClick={() => handleDeleteBill(b.id, b.utility_type)}
+                                title="Elimina bolletta"
+                                style={{ border: 'none', background: 'none', color: '#e53e3e', cursor: 'pointer', fontSize: '13px', padding: '0 2px' }}
+                              >
+                                ✕
+                              </button>
+                              </span>
                             ))}
                           </div>
                         ) : (
