@@ -20,9 +20,11 @@ export default function App() {
 
   const [viewMode, setViewMode] = useState<'owner' | 'tenant'>('tenant');
 
-  const [showPinModal, setShowPinModal] = useState(false);
-  const [enteredPin, setEnteredPin] = useState('');
-  const CORRECT_PIN = '021296';
+  const [showLoginModal, setShowLoginModal] = useState(false);
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [session, setSession] = useState<any>(null);
+  const [documents, setDocuments] = useState<{ [name: string]: string | null }>({});
 
   const [billForm, setBillForm] = useState({
     type: 'Luce',
@@ -33,45 +35,74 @@ export default function App() {
   });
 
   useEffect(() => {
+    supabase.auth.getSession().then(({ data }) => setSession(data.session));
+    const { data: listener } = supabase.auth.onAuthStateChange((_e, sess) => {
+      setSession(sess);
+      if (!sess) setViewMode('tenant');
+    });
     fetchData();
+    return () => listener.subscription.unsubscribe();
   }, []);
 
-  const fetchData = async () => {
+  const storagePath = (fileUrl: string | null, bucket: string): string | null => {
+    if (!fileUrl) return null;
+    const marker = `/object/public/${bucket}/`;
+    const i = fileUrl.indexOf(marker);
+    if (i >= 0) return decodeURIComponent(fileUrl.slice(i + marker.length));
+    return fileUrl.startsWith('http') ? null : fileUrl;
+  };
+
+  const fetchData = async (ownerMode = viewMode === 'owner') => {
     try {
       setLoading(true);
       setErrorMsg(null);
-
-      const { data: tenantData, error: tErr } = await supabase
-        .from('tenants')
-        .select('*')
-        .eq('id', 1)
-        .maybeSingle();
-      if (tErr) throw tErr;
-      if (tenantData) setContract(tenantData);
-
-      const { data: paymentsData, error: pErr } = await supabase
-        .from('payments')
-        .select('*')
-        .order('id');
-      if (pErr) throw pErr;
-      if (paymentsData) setPayments(paymentsData);
-
-      const { data: billsData, error: bErr } = await supabase
-        .from('bills')
-        .select('*');
-      if (bErr) throw bErr;
-      
-      if (billsData) {
+      if (!ownerMode) {
+        const res = await fetch(
+          `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/tenant-read`
+        );
+        if (!res.ok) throw new Error('Lettura dati non riuscita');
+        const payload = await res.json();
+        setContract(payload.contract);
+        setPayments(payload.payments ?? []);
+        setDocuments(payload.documents ?? {});
         const map: { [paymentId: number]: any[] } = {};
-        billsData.forEach((bill) => {
-          if (!map[bill.payment_id]) {
-            map[bill.payment_id] = [];
-          }
+        (payload.bills ?? []).forEach((bill: any) => {
+          if (!map[bill.payment_id]) map[bill.payment_id] = [];
           map[bill.payment_id].push(bill);
         });
         setBillsMap(map);
+        return;
       }
-
+      const { data: tenantData, error: tErr } = await supabase
+        .from('tenants').select('*').eq('id', 1).maybeSingle();
+      if (tErr) throw tErr;
+      if (tenantData) setContract(tenantData);
+      const { data: paymentsData, error: pErr } = await supabase
+        .from('payments').select('*').order('id');
+      if (pErr) throw pErr;
+      if (paymentsData) setPayments(paymentsData);
+      const { data: billsData, error: bErr } = await supabase.from('bills').select('*');
+      if (bErr) throw bErr;
+      if (billsData) {
+        const map: { [paymentId: number]: any[] } = {};
+        for (const bill of billsData) {
+          const path = storagePath(bill.file_url, 'bollette');
+          let signed: string | null = null;
+          if (path) {
+            const { data } = await supabase.storage.from('bollette').createSignedUrl(path, 600);
+            signed = data?.signedUrl ?? null;
+          }
+          if (!map[bill.payment_id]) map[bill.payment_id] = [];
+          map[bill.payment_id].push({ ...bill, file_url: signed });
+        }
+        setBillsMap(map);
+      }
+      const docs: { [name: string]: string | null } = {};
+      for (const name of ['APE SIGLATA.pdf', 'VISURA CATASTALE.pdf']) {
+        const { data } = await supabase.storage.from('documenti-immobile').createSignedUrl(name, 600);
+        docs[name] = data?.signedUrl ?? null;
+      }
+      setDocuments(docs);
     } catch (err: any) {
       console.error('Errore dettagliato:', err);
       setErrorMsg(err.message || JSON.stringify(err));
@@ -97,7 +128,7 @@ export default function App() {
     const paymentToUpdate = payments.find((p) => p.id === monthId);
     if (!paymentToUpdate) return;
 
-    let publicUrl = '';
+    let storedPath = '';
     const fileInput = (
       document.getElementById('pdf-file-input') as HTMLInputElement
     )?.files?.[0];
@@ -115,11 +146,7 @@ export default function App() {
         return;
       }
 
-      const { data: publicURLData } = supabase.storage
-        .from('bollette')
-        .getPublicUrl(fileName);
-
-      publicUrl = publicURLData.publicUrl;
+      storedPath = fileName;
     }
 
     // Utenze e totale del mese vengono ricalcolati dal database (trigger su 'bills')
@@ -129,7 +156,7 @@ export default function App() {
         utility_type: billForm.type,
         total_bill_amount: parseFloat(billForm.billAmount) || share,
         tenant_share: share,
-        file_url: publicUrl,
+        file_url: storedPath,
       },
     ]);
 
@@ -192,7 +219,7 @@ export default function App() {
     doc.line(20, 40, 190, 40);
     doc.text(`Immobile: ${contract?.address}`, 20, 50);
     doc.text(
-      `Inquilino: ${contract?.tenant_name} (${contract?.tenant_cf})`,
+      `Inquilino: ${contract?.tenant_name}`,
       20,
       58
     );
@@ -230,16 +257,28 @@ export default function App() {
     );
   };
 
-  const handleVerifyPin = (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (enteredPin === CORRECT_PIN) {
-      setViewMode('owner');
-      setShowPinModal(false);
-      setEnteredPin('');
-    } else {
-      alert('Codice PIN errato!');
-      setEnteredPin('');
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: loginEmail.trim(),
+      password: loginPassword,
+    });
+    if (error || !data.session) {
+      alert('Accesso non riuscito: controlla email e password.');
+      return;
     }
+    setSession(data.session);
+    setShowLoginModal(false);
+    setLoginPassword('');
+    setViewMode('owner');
+    fetchData(true);
+  };
+
+  const handleLogout = async () => {
+    await supabase.auth.signOut();
+    setSession(null);
+    setViewMode('tenant');
+    fetchData(false);
   };
 
   if (errorMsg) {
@@ -309,7 +348,7 @@ export default function App() {
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             {viewMode === 'owner' ? (
               <button
-                onClick={() => setViewMode('tenant')}
+                onClick={handleLogout}
                 style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -326,11 +365,11 @@ export default function App() {
                   width: '100%',
                 }}
               >
-                <User size={16} /> Torna a Vista Inquilino
+                <User size={16} /> Esci e torna a Vista Inquilino
               </button>
             ) : (
               <button
-                onClick={() => setShowPinModal(true)}
+                onClick={() => (session ? (setViewMode('owner'), fetchData(true)) : setShowLoginModal(true))}
                 style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -347,13 +386,13 @@ export default function App() {
                   width: '100%',
                 }}
               >
-                <Lock size={16} /> Accesso Proprietario (PIN)
+                <Lock size={16} /> Accesso Proprietario
               </button>
             )}
           </div>
         </header>
 
-        {showPinModal && (
+        {showLoginModal && (
           <div
             style={{
               position: 'fixed',
@@ -389,11 +428,11 @@ export default function App() {
               >
                 <Lock color="#2d3748" size={20} />
                 <h3 style={{ margin: 0, fontSize: '18px' }}>
-                  Inserisci PIN Riservato
+                  Accesso Proprietario
                 </h3>
               </div>
               <form
-                onSubmit={handleVerifyPin}
+                onSubmit={handleLogin}
                 style={{
                   display: 'flex',
                   flexDirection: 'column',
@@ -401,19 +440,21 @@ export default function App() {
                 }}
               >
                 <input
-                  type="password"
-                  placeholder="PIN"
-                  value={enteredPin}
-                  onChange={(e) => setEnteredPin(e.target.value)}
+                  type="email"
+                  placeholder="Email"
+                  value={loginEmail}
+                  onChange={(e) => setLoginEmail(e.target.value)}
                   autoFocus
-                  style={{
-                    padding: '8px',
-                    borderRadius: '4px',
-                    border: '1px solid #cbd5e0',
-                    fontSize: '16px',
-                    textAlign: 'center',
-                    letterSpacing: '4px',
-                  }}
+                  required
+                  style={{ padding: '8px', borderRadius: '4px', border: '1px solid #cbd5e0', fontSize: '16px' }}
+                />
+                <input
+                  type="password"
+                  placeholder="Password"
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  required
+                  style={{ padding: '8px', borderRadius: '4px', border: '1px solid #cbd5e0', fontSize: '16px' }}
                 />
                 <div style={{ display: 'flex', gap: '8px', marginTop: '4px' }}>
                   <button
@@ -429,14 +470,11 @@ export default function App() {
                       cursor: 'pointer',
                     }}
                   >
-                    Sblocca
+                    Accedi
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setShowPinModal(false);
-                      setEnteredPin('');
-                    }}
+                    onClick={() => { setShowLoginModal(false); setLoginPassword(''); }}
                     style={{
                       flex: 1,
                       backgroundColor: '#edf2f7',
@@ -1046,7 +1084,7 @@ export default function App() {
               </h3>
               <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
                 <a
-                  href="https://vwsvfyneyziytdmxkxgi.supabase.co/storage/v1/object/public/documenti-immobile/APE%20SIGLATA.pdf"
+                  href={documents['APE SIGLATA.pdf'] ?? '#'}
                   target="_blank"
                   rel="noopener noreferrer"
                   style={{
@@ -1063,7 +1101,7 @@ export default function App() {
                   📄 Visualizza APE
                 </a>
                 <a
-                  href="https://vwsvfyneyziytdmxkxgi.supabase.co/storage/v1/object/public/documenti-immobile/VISURA%20CATASTALE.pdf"
+                  href={documents['VISURA CATASTALE.pdf'] ?? '#'}
                   target="_blank"
                   rel="noopener noreferrer"
                   style={{
