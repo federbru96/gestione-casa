@@ -24,6 +24,12 @@ export default function App() {
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [session, setSession] = useState<any>(null);
+  const [showSetPasswordModal, setShowSetPasswordModal] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [setPasswordError, setSetPasswordError] = useState<string | null>(null);
+  const [setPasswordBusy, setSetPasswordBusy] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
   const [documents, setDocuments] = useState<{ [name: string]: string | null }>({});
 
   const [billForm, setBillForm] = useState({
@@ -35,9 +41,30 @@ export default function App() {
   });
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => setSession(data.session));
-    const { data: listener } = supabase.auth.onAuthStateChange((_e, sess) => {
+    const params = new URLSearchParams(
+      window.location.hash.replace(/^#/, '') || window.location.search.replace(/^\?/, '')
+    );
+    const authType = params.get('type');
+    const authError = params.get('error_description') || params.get('error');
+    if (authType === 'invite' || authType === 'recovery') {
+      setShowSetPasswordModal(true);
+      if (authError) {
+        setSetPasswordError(
+          'Il link non è più valido o è scaduto. Chiudi questa finestra, apri Accesso Proprietario e usa “Password dimenticata?” per ricevere un nuovo link.'
+        );
+      }
+    }
+    supabase.auth.getSession().then(({ data }) => {
+      setSession(data.session);
+      if ((authType === 'invite' || authType === 'recovery') && !data.session && !authError) {
+        setSetPasswordError(
+          'Sessione del link non trovata: il link potrebbe essere scaduto o già usato. Chiudi e richiedi un nuovo link con “Password dimenticata?” da Accesso Proprietario.'
+        );
+      }
+    });
+    const { data: listener } = supabase.auth.onAuthStateChange((event, sess) => {
       setSession(sess);
+      if (event === 'PASSWORD_RECOVERY') setShowSetPasswordModal(true);
       if (!sess) setViewMode('tenant');
     });
     fetchData();
@@ -274,6 +301,57 @@ export default function App() {
     fetchData(true);
   };
 
+  const handleSetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSetPasswordError(null);
+    if (newPassword.length < 8) {
+      setSetPasswordError('La password deve avere almeno 8 caratteri.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setSetPasswordError('Le due password non coincidono.');
+      return;
+    }
+    setSetPasswordBusy(true);
+    const { data, error } = await supabase.auth.updateUser({
+      password: newPassword,
+    });
+    setSetPasswordBusy(false);
+    if (error || !data.user) {
+      setSetPasswordError(
+        'Impostazione non riuscita: il link potrebbe essere scaduto o già usato. Richiedi un nuovo link con “Password dimenticata?” da Accesso Proprietario.'
+      );
+      return;
+    }
+    const { data: sessionData } = await supabase.auth.getSession();
+    setSession(sessionData.session);
+    setNewPassword('');
+    setConfirmPassword('');
+    setShowSetPasswordModal(false);
+    window.history.replaceState({}, document.title, window.location.pathname);
+    setViewMode('owner');
+    fetchData(true);
+    alert('Password proprietario impostata. Ora sei in vista proprietario.');
+  };
+
+  const handleResetPassword = async () => {
+    const email = loginEmail.trim();
+    if (!email) {
+      alert('Inserisci prima la tua email, poi tocca “Password dimenticata?”.');
+      return;
+    }
+    setResetBusy(true);
+    const { error } = await supabase.auth.resetPasswordForEmail(email, {
+      redirectTo: window.location.origin + window.location.pathname,
+    });
+    setResetBusy(false);
+    if (error) {
+      alert('Invio link non riuscito. Riprova tra qualche minuto.');
+      return;
+    }
+    alert('Se l’email è registrata, riceverai un link per impostare la password.');
+  };
+
   const handleLogout = async () => {
     await supabase.auth.signOut();
     setSession(null);
@@ -456,6 +534,14 @@ export default function App() {
                   required
                   style={{ padding: '8px', borderRadius: '4px', border: '1px solid #cbd5e0', fontSize: '16px' }}
                 />
+                <button
+                  type="button"
+                  onClick={handleResetPassword}
+                  disabled={resetBusy}
+                  style={{ background: 'none', border: 'none', color: '#3182ce', cursor: 'pointer', padding: 0, textAlign: 'left', fontSize: '14px' }}
+                >
+                  {resetBusy ? 'Invio in corso…' : 'Password dimenticata?'}
+                </button>
                 <div style={{ display: 'flex', gap: '8px', marginTop: '4px' }}>
                   <button
                     type="submit"
@@ -487,6 +573,36 @@ export default function App() {
                     }}
                   >
                     Annulla
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+
+        {showSetPasswordModal && (
+          <div style={{ position: 'fixed', top: 0, left: 0, width: '100%', height: '100%', backgroundColor: 'rgba(0,0,0,0.5)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 1100, padding: '16px' }}>
+            <div style={{ backgroundColor: 'white', padding: '24px', borderRadius: '8px', width: '100%', maxWidth: '340px', boxShadow: '0 4px 12px rgba(0,0,0,0.15)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
+                <Lock color="#2d3748" size={20} />
+                <h3 style={{ margin: 0, fontSize: '18px' }}>Imposta password proprietario</h3>
+              </div>
+              <p style={{ marginTop: 0, color: '#4a5568', fontSize: '14px' }}>
+                Scegli la password per accedere come proprietario. Minimo 8 caratteri.
+              </p>
+              {setPasswordError && (
+                <p style={{ backgroundColor: '#fff5f5', color: '#c53030', padding: '10px', borderRadius: '4px', fontSize: '14px' }}>{setPasswordError}</p>
+              )}
+              <form onSubmit={handleSetPassword} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <input type="password" placeholder="Nuova password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} autoFocus required autoComplete="new-password" style={{ padding: '8px', borderRadius: '4px', border: '1px solid #cbd5e0', fontSize: '16px' }} />
+                <input type="password" placeholder="Conferma password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} required autoComplete="new-password" style={{ padding: '8px', borderRadius: '4px', border: '1px solid #cbd5e0', fontSize: '16px' }} />
+                <div style={{ display: 'flex', gap: '8px', marginTop: '4px' }}>
+                  <button type="submit" disabled={setPasswordBusy} style={{ flex: 1, backgroundColor: '#3182ce', color: 'white', border: 'none', padding: '8px', borderRadius: '4px', fontWeight: 'bold', cursor: 'pointer' }}>
+                    {setPasswordBusy ? 'Salvataggio…' : 'Salva password'}
+                  </button>
+                  <button type="button" onClick={() => { setShowSetPasswordModal(false); setNewPassword(''); setConfirmPassword(''); window.history.replaceState({}, document.title, window.location.pathname); }} style={{ flex: 1, backgroundColor: '#edf2f7', color: '#4a5568', border: 'none', padding: '8px', borderRadius: '4px', fontWeight: 'bold', cursor: 'pointer' }}>
+                    Chiudi
                   </button>
                 </div>
               </form>
