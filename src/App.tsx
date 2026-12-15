@@ -314,7 +314,7 @@ export default function App() {
     }
     setSetPasswordBusy(true);
     const { data, error } = await supabase.auth.updateUser({
-      password: <redacted>
+      password: newPassword,
     });
     setSetPasswordBusy(false);
     if (error || !data.user) {
